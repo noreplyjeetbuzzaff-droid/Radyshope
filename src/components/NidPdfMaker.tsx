@@ -36,7 +36,12 @@ const CARD_H_MM = 54.0;
 const CARD_DPI = 300;
 const PX_PER_MM = CARD_DPI / 25.4;
 
-function applyAiDocumentScanClean(ctx: CanvasRenderingContext2D, w: number, h: number) {
+function applyAiDocumentScanClean(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  runSharpen: boolean
+) {
   const imgData = ctx.getImageData(0, 0, w, h);
   const d = imgData.data;
 
@@ -61,7 +66,6 @@ function applyAiDocumentScanClean(ctx: CanvasRenderingContext2D, w: number, h: n
 
   const gain = 246 / whitePoint;
   for (let i = 0; i < d.length; i += 4) {
-    // Stretch brightness & deepen dark ink/text gently
     for (let c = 0; c < 3; c++) {
       let v = d[i + c] * gain;
       if (v < 95) {
@@ -73,20 +77,24 @@ function applyAiDocumentScanClean(ctx: CanvasRenderingContext2D, w: number, h: n
     }
   }
 
-  // Gentle unsharp pass for crisp NID text & QR readability
-  const copy = new Uint8ClampedArray(d);
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      const i = (y * w + x) * 4;
-      for (let c = 0; c < 3; c++) {
-        const blur =
-          (copy[i - w * 4 + c] +
-            copy[i + w * 4 + c] +
-            copy[i - 4 + c] +
-            copy[i + 4 + c] +
-            copy[i + c] * 4) /
-          8;
-        d[i + c] = Math.max(0, Math.min(255, Math.round(copy[i + c] + (copy[i + c] - blur) * 0.45)));
+  if (runSharpen) {
+    const copy = new Uint8ClampedArray(d);
+    for (let y = 1; y < h - 1; y++) {
+      for (let x = 1; x < w - 1; x++) {
+        const i = (y * w + x) * 4;
+        for (let c = 0; c < 3; c++) {
+          const blur =
+            (copy[i - w * 4 + c] +
+              copy[i + w * 4 + c] +
+              copy[i - 4 + c] +
+              copy[i + 4 + c] +
+              copy[i + c] * 4) /
+            8;
+          d[i + c] = Math.max(
+            0,
+            Math.min(255, Math.round(copy[i + c] + (copy[i + c] - blur) * 0.45))
+          );
+        }
       }
     }
   }
@@ -94,7 +102,12 @@ function applyAiDocumentScanClean(ctx: CanvasRenderingContext2D, w: number, h: n
   ctx.putImageData(imgData, 0, 0);
 }
 
-function renderCardToCanvas(side: NidSideState, outW: number, outH: number): HTMLCanvasElement {
+function renderCardToCanvas(
+  side: NidSideState,
+  outW: number,
+  outH: number,
+  runSharpen: boolean
+): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
   canvas.width = outW;
   canvas.height = outH;
@@ -130,10 +143,86 @@ function renderCardToCanvas(side: NidSideState, outW: number, outH: number): HTM
   ctx.restore();
 
   if (side.enhanceScan) {
-    applyAiDocumentScanClean(ctx, outW, outH);
+    applyAiDocumentScanClean(ctx, outW, outH, runSharpen);
   }
 
   return canvas;
+}
+
+function renderA4SheetToCanvas(
+  canvas: HTMLCanvasElement,
+  front: NidSideState,
+  back: NidSideState,
+  layout: NidLayoutSettings,
+  dpi: number,
+  fullSharpen: boolean
+) {
+  const pxPerMm = dpi / 25.4;
+  const a4W = Math.round(210 * pxPerMm);
+  const a4H = Math.round(297 * pxPerMm);
+  if (canvas.width !== a4W) canvas.width = a4W;
+  if (canvas.height !== a4H) canvas.height = a4H;
+
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, a4W, a4H);
+
+  let topY = Math.round(22 * pxPerMm);
+
+  if (layout.showLabel && layout.labelText.trim()) {
+    ctx.fillStyle = '#0F172A';
+    ctx.font = `600 ${Math.round(5.2 * pxPerMm)}px "Plus Jakarta Sans", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText(layout.labelText.trim(), a4W / 2, topY);
+    topY += Math.round(14 * pxPerMm);
+  }
+
+  const cardW = Math.round(CARD_W_MM * layout.scale * pxPerMm);
+  const cardH = Math.round(CARD_H_MM * layout.scale * pxPerMm);
+
+  const drawCardSlot = (
+    side: NidSideState,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    placeholderLabel: string
+  ) => {
+    if (side.img) {
+      const rendered = renderCardToCanvas(side, w, h, fullSharpen);
+      ctx.drawImage(rendered, x, y, w, h);
+    } else {
+      ctx.fillStyle = '#F8FAFC';
+      ctx.fillRect(x, y, w, h);
+      ctx.fillStyle = '#94A3B8';
+      ctx.font = `500 ${Math.round(3.8 * pxPerMm)}px "DM Sans", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText(placeholderLabel, x + w / 2, y + h / 2);
+    }
+
+    if (layout.showBorder || !side.img) {
+      ctx.strokeStyle = side.img ? '#94A3B8' : '#CBD5E1';
+      ctx.lineWidth = Math.max(1, dpi / 150);
+      ctx.strokeRect(x, y, w, h);
+    }
+  };
+
+  if (layout.arrangement === 'stacked') {
+    const cx = Math.round((a4W - cardW) / 2);
+    const gap = Math.round(16 * pxPerMm);
+    drawCardSlot(front, cx, topY, cardW, cardH, 'NID Front Side');
+    drawCardSlot(back, cx, topY + cardH + gap, cardW, cardH, 'NID Back Side');
+  } else {
+    const gap = Math.round(10 * pxPerMm);
+    const maxSingleW = Math.round((a4W - 24 * pxPerMm - gap) / 2);
+    const fitRatio = cardW > maxSingleW ? maxSingleW / cardW : 1;
+    const fw = Math.round(cardW * fitRatio);
+    const fh = Math.round(cardH * fitRatio);
+    const sx = Math.round((a4W - (fw * 2 + gap)) / 2);
+
+    drawCardSlot(front, sx, topY, fw, fh, 'NID Front');
+    drawCardSlot(back, sx + fw + gap, topY, fw, fh, 'NID Back');
+  }
 }
 
 export const NidPdfMaker: React.FC<NidPdfMakerProps> = ({
@@ -176,105 +265,20 @@ export const NidPdfMaker: React.FC<NidPdfMakerProps> = ({
     loadSideUrl(url, target, true);
   };
 
-  // Render crisp A4 sheet preview whenever front, back, or layout changes
+  // Render smooth fast preview (120 DPI) during interactive edits
   useEffect(() => {
     const canvas = a4CanvasRef.current;
     if (!canvas) return;
-    const a4W = Math.round(210 * PX_PER_MM); // 2480 px
-    const a4H = Math.round(297 * PX_PER_MM); // 3508 px
-    canvas.width = a4W;
-    canvas.height = a4H;
-
-    const ctx = canvas.getContext('2d')!;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, a4W, a4H);
-
-    let topY = Math.round(22 * PX_PER_MM);
-
-    if (layout.showLabel && layout.labelText.trim()) {
-      ctx.fillStyle = '#0F172A';
-      ctx.font = `600 ${Math.round(5.2 * PX_PER_MM)}px "Plus Jakarta Sans", sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.fillText(layout.labelText.trim(), a4W / 2, topY);
-      topY += Math.round(14 * PX_PER_MM);
-    }
-
-    const cardW = Math.round(CARD_W_MM * layout.scale * PX_PER_MM);
-    const cardH = Math.round(CARD_H_MM * layout.scale * PX_PER_MM);
-
-    const drawCardSlot = (
-      side: NidSideState,
-      x: number,
-      y: number,
-      placeholderLabel: string
-    ) => {
-      if (side.img) {
-        const rendered = renderCardToCanvas(side, cardW, cardH);
-        ctx.drawImage(rendered, x, y, cardW, cardH);
-      } else {
-        ctx.fillStyle = '#F8FAFC';
-        ctx.fillRect(x, y, cardW, cardH);
-        ctx.fillStyle = '#94A3B8';
-        ctx.font = `500 ${Math.round(4 * PX_PER_MM)}px "DM Sans", sans-serif`;
-        ctx.textAlign = 'center';
-        ctx.fillText(placeholderLabel, x + cardW / 2, y + cardH / 2);
-      }
-
-      if (layout.showBorder || !side.img) {
-        ctx.strokeStyle = side.img ? '#94A3B8' : '#CBD5E1';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x, y, cardW, cardH);
-      }
-    };
-
-    if (layout.arrangement === 'stacked') {
-      const cx = Math.round((a4W - cardW) / 2);
-      const gap = Math.round(16 * PX_PER_MM);
-      drawCardSlot(front, cx, topY, 'NID Front Side');
-      drawCardSlot(back, cx, topY + cardH + gap, 'NID Back Side');
-    } else {
-      const gap = Math.round(10 * PX_PER_MM);
-      const totalW = cardW * 2 + gap;
-      const startX = Math.round((a4W - totalW) / 2);
-      // Fit side-by-side cleanly within 210mm A4 width
-      const maxSingleW = Math.round((a4W - 24 * PX_PER_MM - gap) / 2);
-      const fitRatio = cardW > maxSingleW ? maxSingleW / cardW : 1;
-      const fw = Math.round(cardW * fitRatio);
-      const fh = Math.round(cardH * fitRatio);
-      const sx = Math.round((a4W - (fw * 2 + gap)) / 2);
-
-      const drawScaledSlot = (side: NidSideState, x: number, y: number, label: string) => {
-        if (side.img) {
-          const rendered = renderCardToCanvas(side, fw, fh);
-          ctx.drawImage(rendered, x, y, fw, fh);
-        } else {
-          ctx.fillStyle = '#F8FAFC';
-          ctx.fillRect(x, y, fw, fh);
-          ctx.fillStyle = '#94A3B8';
-          ctx.font = `500 ${Math.round(3.6 * PX_PER_MM)}px "DM Sans", sans-serif`;
-          ctx.textAlign = 'center';
-          ctx.fillText(label, x + fw / 2, y + fh / 2);
-        }
-        if (layout.showBorder || !side.img) {
-          ctx.strokeStyle = side.img ? '#94A3B8' : '#CBD5E1';
-          ctx.lineWidth = 2;
-          ctx.strokeRect(x, y, fw, fh);
-        }
-      };
-
-      drawScaledSlot(front, sx, topY, 'NID Front');
-      drawScaledSlot(back, sx + fw + gap, topY, 'NID Back');
-      void startX;
-    }
+    renderA4SheetToCanvas(canvas, front, back, layout, 120, false);
   }, [front, back, layout]);
 
   const handleDownloadPdf = async () => {
-    const canvas = a4CanvasRef.current;
-    if (!canvas) return;
     setIsExporting(true);
     try {
+      const exportCanvas = document.createElement('canvas');
+      renderA4SheetToCanvas(exportCanvas, front, back, layout, CARD_DPI, true);
       const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+      const dataUrl = exportCanvas.toDataURL('image/jpeg', 0.94);
       doc.addImage(dataUrl, 'JPEG', 0, 0, 210, 297);
       doc.save('nid_card_a4.pdf');
     } finally {
@@ -295,9 +299,9 @@ export const NidPdfMaker: React.FC<NidPdfMakerProps> = ({
   });
 
   const handleDownloadPng = () => {
-    const canvas = a4CanvasRef.current;
-    if (!canvas) return;
-    canvas.toBlob((blob) => {
+    const exportCanvas = document.createElement('canvas');
+    renderA4SheetToCanvas(exportCanvas, front, back, layout, CARD_DPI, true);
+    exportCanvas.toBlob((blob) => {
       if (!blob) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');

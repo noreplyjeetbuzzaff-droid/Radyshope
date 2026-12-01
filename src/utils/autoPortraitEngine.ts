@@ -1,5 +1,5 @@
 import { jsPDF } from 'jspdf';
-import { removeBackground } from '@imgly/background-removal';
+import { preload, removeBackground } from '@imgly/background-removal';
 import {
   CropTransform,
   CutoutEngine,
@@ -31,6 +31,27 @@ export interface ForegroundMaskResult {
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+// Precomputed exp LUT for fast bilateral skin smoothing (colorDistSq / 1152)
+const BILATERAL_SIGMA_SQ = 2 * 24 * 24;
+const BILATERAL_LUT_SCALE = 1 / 64;
+const BILATERAL_EXP_LUT = (() => {
+  const lut = new Float32Array(3072);
+  for (let i = 0; i < lut.length; i++) {
+    lut[i] = Math.exp(-(i * 64) / BILATERAL_SIGMA_SQ);
+  }
+  return lut;
+})();
+
+let warmStarted = false;
+export function warmPortraitEngine(): void {
+  if (warmStarted) return;
+  warmStarted = true;
+  void getMediaPipeFaceDetector();
+  void preload({ model: 'isnet_quint8', proxyToWorker: false }).catch(() => {
+    // Ignore background warmup failures cleanly
+  });
 }
 
 function rgbToYCbCr(r: number, g: number, b: number) {
@@ -507,7 +528,7 @@ function addColorCluster(clusters: RgbCluster[], r: number, g: number, b: number
  */
 function decontaminateEdges(px: Uint8ClampedArray, w: number, h: number) {
   const copy = new Uint8ClampedArray(px);
-  const r = 3;
+  const r = 2;
   for (let y = r; y < h - r; y++) {
     for (let x = r; x < w - r; x++) {
       const idx = (y * w + x) * 4;
@@ -817,8 +838,8 @@ export async function buildForegroundAlphaMask(
   const srcW = img.naturalWidth || img.width;
   const srcH = img.naturalHeight || img.height;
 
-  // Tier 1: High-precision IS-Net FP16 (with quint8 fallback) — remove.bg-class smooth matting
-  const maxIsNetDim = 1200;
+  // Tier 1: Fast IS-Net Quint8 (with FP16 fallback) — high-accuracy smooth matting at 900px
+  const maxIsNetDim = 900;
   const isScale = Math.min(1, maxIsNetDim / Math.max(srcW, srcH));
   const iw = Math.max(64, Math.round(srcW * isScale));
   const ih = Math.max(64, Math.round(srcH * isScale));
@@ -830,13 +851,13 @@ export async function buildForegroundAlphaMask(
   pctx.drawImage(img, 0, 0, iw, ih);
 
   const inputBlob = await new Promise<Blob>((resolve) =>
-    prepCanvas.toBlob((b) => resolve(b || new Blob()), 'image/jpeg', 0.95)
+    prepCanvas.toBlob((b) => resolve(b || new Blob()), 'image/jpeg', 0.94)
   );
 
   if (inputBlob.size > 0) {
-    const modelsToTry: Array<{ model: 'isnet_fp16' | 'isnet_quint8'; engine: CutoutEngine }> = [
-      { model: 'isnet_fp16', engine: 'isnet-fp16' },
+    const modelsToTry: Array<{ model: 'isnet_quint8' | 'isnet_fp16'; engine: CutoutEngine }> = [
       { model: 'isnet_quint8', engine: 'isnet-quint8' },
+      { model: 'isnet_fp16', engine: 'isnet-fp16' },
     ];
 
     for (const candidate of modelsToTry) {
@@ -1261,11 +1282,10 @@ function applyStudioSubjectEffects(
     }
   }
 
-  // 3. Free AI Edge-Preserving Skin Polish (bilateral filter strictly on skin pixels)
+  // 3. Free AI Edge-Preserving Skin Polish (LUT bilateral filter strictly on skin pixels)
   if (skinSmooth > 0) {
     const copy = new Uint8ClampedArray(d);
     const blendStrength = clamp((skinSmooth / 60) * 0.68, 0, 0.72);
-    const sigmaColorSq = 2 * 24 * 24;
     const rad = 2;
 
     for (let y = rad; y < h - rad; y++) {
@@ -1276,7 +1296,6 @@ function applyStudioSubjectEffects(
         const g0 = copy[i + 1];
         const b0 = copy[i + 2];
         const lum0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
-        // Skip dark eyes/eyebrows/lashes & non-skin areas
         if (lum0 < 62) continue;
         const skinScore = computeSkinLikelihood(r0, g0, b0);
         if (skinScore < 0.34) continue;
@@ -1287,14 +1306,18 @@ function applyStudioSubjectEffects(
         let sumW = 0;
 
         for (let dy = -rad; dy <= rad; dy++) {
+          const rowOffset = (y + dy) * w;
           for (let dx = -rad; dx <= rad; dx++) {
-            const ni = ((y + dy) * w + (x + dx)) * 4;
+            const ni = (rowOffset + x + dx) * 4;
             if (copy[ni + 3] < 200) continue;
             const dr = copy[ni] - r0;
             const dg = copy[ni + 1] - g0;
             const db = copy[ni + 2] - b0;
-            const colorDistSq = dr * dr + dg * dg + db * db;
-            const wgt = Math.exp(-colorDistSq / sigmaColorSq);
+            const lutIdx = Math.min(
+              BILATERAL_EXP_LUT.length - 1,
+              ((dr * dr + dg * dg + db * db) * BILATERAL_LUT_SCALE) | 0
+            );
+            const wgt = BILATERAL_EXP_LUT[lutIdx];
             sumR += copy[ni] * wgt;
             sumG += copy[ni + 1] * wgt;
             sumB += copy[ni + 2] * wgt;
@@ -1337,6 +1360,41 @@ function applyStudioSubjectEffects(
   ctx.putImageData(imgData, 0, 0);
 }
 
+export function composeMaskedSubject(
+  img: HTMLImageElement,
+  maskCanvas: HTMLCanvasElement,
+  manualRestoreCanvas: HTMLCanvasElement | null,
+  manualEraseCanvas: HTMLCanvasElement | null,
+  targetCanvas?: HTMLCanvasElement | null
+): HTMLCanvasElement {
+  const comp = targetCanvas || document.createElement('canvas');
+  if (comp.width !== maskCanvas.width) comp.width = maskCanvas.width;
+  if (comp.height !== maskCanvas.height) comp.height = maskCanvas.height;
+  const cctx = comp.getContext('2d')!;
+  cctx.clearRect(0, 0, comp.width, comp.height);
+
+  if (manualRestoreCanvas) {
+    const restoreLayer = document.createElement('canvas');
+    restoreLayer.width = comp.width;
+    restoreLayer.height = comp.height;
+    const rctx = restoreLayer.getContext('2d')!;
+    rctx.drawImage(img, 0, 0, comp.width, comp.height);
+    rctx.globalCompositeOperation = 'destination-in';
+    rctx.drawImage(manualRestoreCanvas, 0, 0, comp.width, comp.height);
+    cctx.drawImage(restoreLayer, 0, 0);
+  }
+
+  cctx.drawImage(maskCanvas, 0, 0);
+
+  if (manualEraseCanvas) {
+    cctx.globalCompositeOperation = 'destination-out';
+    cctx.drawImage(manualEraseCanvas, 0, 0, comp.width, comp.height);
+    cctx.globalCompositeOperation = 'source-over';
+  }
+
+  return comp;
+}
+
 export function renderPassportCanvas(
   targetCanvas: HTMLCanvasElement,
   img: HTMLImageElement,
@@ -1347,10 +1405,12 @@ export function renderPassportCanvas(
   adjustments: StudioAdjustments,
   outputW: number,
   outputH: number,
-  showOriginalOnly = false
+  showOriginalOnly = false,
+  precomposedSubject?: HTMLCanvasElement | null,
+  fastPreview = false
 ) {
-  targetCanvas.width = outputW;
-  targetCanvas.height = outputH;
+  if (targetCanvas.width !== outputW) targetCanvas.width = outputW;
+  if (targetCanvas.height !== outputH) targetCanvas.height = outputH;
   const ctx = targetCanvas.getContext('2d', { willReadFrequently: true })!;
 
   ctx.clearRect(0, 0, outputW, outputH);
@@ -1369,31 +1429,12 @@ export function renderPassportCanvas(
 
   let drawSource: HTMLImageElement | HTMLCanvasElement = img;
   if (!showOriginalOnly && adjustments.bgEnabled && maskCanvas) {
-    const comp = document.createElement('canvas');
-    comp.width = maskCanvas.width;
-    comp.height = maskCanvas.height;
-    const cctx = comp.getContext('2d')!;
-
-    if (manualRestoreCanvas) {
-      const restoreLayer = document.createElement('canvas');
-      restoreLayer.width = comp.width;
-      restoreLayer.height = comp.height;
-      const rctx = restoreLayer.getContext('2d')!;
-      rctx.drawImage(img, 0, 0, comp.width, comp.height);
-      rctx.globalCompositeOperation = 'destination-in';
-      rctx.drawImage(manualRestoreCanvas, 0, 0, comp.width, comp.height);
-      cctx.drawImage(restoreLayer, 0, 0);
-    }
-
-    cctx.drawImage(maskCanvas, 0, 0);
-
-    if (manualEraseCanvas) {
-      cctx.globalCompositeOperation = 'destination-out';
-      cctx.drawImage(manualEraseCanvas, 0, 0, comp.width, comp.height);
-      cctx.globalCompositeOperation = 'source-over';
-    }
-
-    drawSource = comp;
+    drawSource =
+      precomposedSubject &&
+      precomposedSubject.width === maskCanvas.width &&
+      precomposedSubject.height === maskCanvas.height
+        ? precomposedSubject
+        : composeMaskedSubject(img, maskCanvas, manualRestoreCanvas, manualEraseCanvas);
   }
 
   const srcAspect = srcW / srcH;
@@ -1402,32 +1443,45 @@ export function renderPassportCanvas(
   const drawW = srcW * baseScale * transform.zoom;
   const drawH = srcH * baseScale * transform.zoom;
 
+  const needsPixelEffects =
+    !showOriginalOnly &&
+    !fastPreview &&
+    (adjustments.warmth !== 0 ||
+      adjustments.sharpness !== 0 ||
+      adjustments.skinSmooth !== 0 ||
+      adjustments.autoWhiteBalance);
+
+  const drawSubjectOnto = (destCtx: CanvasRenderingContext2D) => {
+    destCtx.save();
+    destCtx.translate(
+      outputW * 0.5 + transform.offsetX * outputW,
+      outputH * 0.5 + transform.offsetY * outputH
+    );
+    destCtx.rotate((transform.rotation * Math.PI) / 180);
+
+    if (!showOriginalOnly) {
+      const bPct = 100 + adjustments.brightness;
+      const cPct = 100 + adjustments.contrast;
+      destCtx.filter = `brightness(${bPct}%) contrast(${cPct}%)`;
+    }
+
+    destCtx.drawImage(drawSource, -drawW / 2, -drawH / 2, drawW, drawH);
+    destCtx.restore();
+  };
+
+  if (!needsPixelEffects) {
+    // Hardware-composited fast path (no offscreen allocation or CPU pixel loops)
+    drawSubjectOnto(ctx);
+    return;
+  }
+
   // Render subject onto isolated layer so studio background stays 100% pure hex
   const subjectLayer = document.createElement('canvas');
   subjectLayer.width = outputW;
   subjectLayer.height = outputH;
   const sctx = subjectLayer.getContext('2d', { willReadFrequently: true })!;
-
-  sctx.save();
-  sctx.translate(
-    outputW * 0.5 + transform.offsetX * outputW,
-    outputH * 0.5 + transform.offsetY * outputH
-  );
-  sctx.rotate((transform.rotation * Math.PI) / 180);
-
-  if (!showOriginalOnly) {
-    const bPct = 100 + adjustments.brightness;
-    const cPct = 100 + adjustments.contrast;
-    sctx.filter = `brightness(${bPct}%) contrast(${cPct}%)`;
-  }
-
-  sctx.drawImage(drawSource, -drawW / 2, -drawH / 2, drawW, drawH);
-  sctx.restore();
-
-  if (!showOriginalOnly) {
-    applyStudioSubjectEffects(sctx, outputW, outputH, adjustments);
-  }
-
+  drawSubjectOnto(sctx);
+  applyStudioSubjectEffects(sctx, outputW, outputH, adjustments);
   ctx.drawImage(subjectLayer, 0, 0);
 }
 

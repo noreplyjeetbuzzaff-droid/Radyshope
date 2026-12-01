@@ -1,10 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CameraModal } from './components/CameraModal';
-import { CvMaker } from './components/CvMaker';
 import { Header } from './components/Header';
 import { InspectorPanel } from './components/InspectorPanel';
-import { InvoiceMaker } from './components/InvoiceMaker';
-import { NidPdfMaker } from './components/NidPdfMaker';
 import { SizeGuideAndRules } from './components/SizeGuideAndRules';
 import { StudioCanvas } from './components/StudioCanvas';
 import { UploadIntake } from './components/UploadIntake';
@@ -24,6 +21,7 @@ import {
   applyAlphaAdjustment,
   buildForegroundAlphaMask,
   calculateMaxCopies,
+  composeMaskedSubject,
   computeAutoCropTransform,
   detectPortraitGeometry,
   exportCanvasBlob,
@@ -32,8 +30,19 @@ import {
   getPresetPixelSize,
   renderPassportCanvas,
   renderPrintSheetCanvas,
+  warmPortraitEngine,
 } from './utils/autoPortraitEngine';
 import { extractExifFromFile, extractExifFromUrl } from './utils/exifParser';
+
+const CvMaker = lazy(() =>
+  import('./components/CvMaker').then((m) => ({ default: m.CvMaker }))
+);
+const NidPdfMaker = lazy(() =>
+  import('./components/NidPdfMaker').then((m) => ({ default: m.NidPdfMaker }))
+);
+const InvoiceMaker = lazy(() =>
+  import('./components/InvoiceMaker').then((m) => ({ default: m.InvoiceMaker }))
+);
 
 const DEFAULT_ADJUSTMENTS: StudioAdjustments = {
   brightness: 0,
@@ -189,10 +198,12 @@ export default function App() {
   const singleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sheetCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const composedSubjectRef = useRef<HTMLCanvasElement | null>(null);
   const manualRestoreCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const manualEraseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const skipNextMaskEffectRef = useRef(false);
   const pendingUploadModeRef = useRef<'auto' | 'ready' | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
   const intakeBgRef = useRef<string>('#FFFFFF');
   const baseAlphaRef = useRef<Uint8ClampedArray | null>(null);
   const maskDimsRef = useRef<{ w: number; h: number } | null>(null);
@@ -229,6 +240,28 @@ export default function App() {
     if (!sheetCanvasRef.current) sheetCanvasRef.current = document.createElement('canvas');
   }, []);
 
+  // Quietly warm up bundled face detector & AI cutout WASM when browser is idle
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      warmPortraitEngine();
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const rebuildComposedSubject = useCallback((img: HTMLImageElement | null) => {
+    if (!img || !maskCanvasRef.current) {
+      composedSubjectRef.current = null;
+      return;
+    }
+    composedSubjectRef.current = composeMaskedSubject(
+      img,
+      maskCanvasRef.current,
+      manualRestoreCanvasRef.current,
+      manualEraseCanvasRef.current,
+      composedSubjectRef.current
+    );
+  }, []);
+
   const ensureManualCanvases = useCallback((w: number, h: number) => {
     if (!manualRestoreCanvasRef.current) {
       manualRestoreCanvasRef.current = document.createElement('canvas');
@@ -260,6 +293,7 @@ export default function App() {
 
         if (effectiveMode === 'ready') {
           maskCanvasRef.current = null;
+          composedSubjectRef.current = null;
           baseAlphaRef.current = null;
           maskDimsRef.current = null;
           if (manualRestoreCanvasRef.current) {
@@ -328,6 +362,7 @@ export default function App() {
         setCutoutEngine(maskResult.engine);
         setIsReadyPhotoMode(false);
         ensureManualCanvases(maskResult.width, maskResult.height);
+        rebuildComposedSubject(img);
 
         skipNextMaskEffectRef.current = true;
         setSourceImg(img);
@@ -352,7 +387,7 @@ export default function App() {
         setBgProgress(null);
       }
     },
-    [selectedPreset, useCustomSize, customMm, ensureManualCanvases, uploadMode]
+    [selectedPreset, useCustomSize, customMm, ensureManualCanvases, rebuildComposedSubject, uploadMode]
   );
 
   const loadImageFromUrl = useCallback(
@@ -398,6 +433,7 @@ export default function App() {
         adjustments.bgSensitivity,
         adjustments.bgFeather
       );
+      rebuildComposedSubject(sourceImg);
       setRenderVersion((v) => v + 1);
       return;
     }
@@ -413,17 +449,23 @@ export default function App() {
       baseAlphaRef.current = maskResult.baseAlpha;
       maskDimsRef.current = { w: maskResult.width, h: maskResult.height };
       setCutoutEngine(maskResult.engine);
+      rebuildComposedSubject(sourceImg);
       setRenderVersion((v) => v + 1);
     });
     return () => {
       cancelled = true;
     };
-  }, [sourceImg, detected, adjustments.bgEnabled, adjustments.bgSensitivity, adjustments.bgFeather]);
+  }, [
+    sourceImg,
+    detected,
+    adjustments.bgEnabled,
+    adjustments.bgSensitivity,
+    adjustments.bgFeather,
+    rebuildComposedSubject,
+  ]);
 
-  // Render passport photo + printable sheet whenever parameters change
-  useEffect(() => {
-    if (!sourceImg || !singleCanvasRef.current || !sheetCanvasRef.current) return;
-
+  const flushFullQualitySingle = useCallback(() => {
+    if (!sourceImg || !singleCanvasRef.current) return;
     renderPassportCanvas(
       singleCanvasRef.current,
       sourceImg,
@@ -434,9 +476,22 @@ export default function App() {
       adjustments,
       outputDims.width,
       outputDims.height,
-      isComparingOriginal
+      isComparingOriginal,
+      composedSubjectRef.current,
+      false
     );
+  }, [
+    sourceImg,
+    transform,
+    adjustments,
+    outputDims.width,
+    outputDims.height,
+    isComparingOriginal,
+  ]);
 
+  const flushFullQualitySheet = useCallback(() => {
+    if (!sourceImg || !singleCanvasRef.current || !sheetCanvasRef.current) return;
+    flushFullQualitySingle();
     renderPrintSheetCanvas(
       sheetCanvasRef.current,
       singleCanvasRef.current,
@@ -445,14 +500,86 @@ export default function App() {
       outputDims.heightMm,
       sheetSettings
     );
+  }, [
+    sourceImg,
+    flushFullQualitySingle,
+    selectedPaper,
+    outputDims.widthMm,
+    outputDims.heightMm,
+    sheetSettings,
+  ]);
 
-    try {
-      setPassportPhotoDataUrl(singleCanvasRef.current.toDataURL('image/jpeg', 0.92));
-    } catch {
-      // ignore
+  // 60fps interactive render + debounced crisp full-quality pass (only draws sheet when sheet tab active)
+  useEffect(() => {
+    if (!sourceImg || !singleCanvasRef.current || !sheetCanvasRef.current) return;
+
+    if (settleTimerRef.current) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+
+    const hasPixelFx =
+      !isComparingOriginal &&
+      (adjustments.warmth !== 0 ||
+        adjustments.sharpness !== 0 ||
+        adjustments.skinSmooth !== 0 ||
+        adjustments.autoWhiteBalance);
+
+    // Immediate hardware-composited pass for 60fps dragging/zooming/sliding
+    renderPassportCanvas(
+      singleCanvasRef.current,
+      sourceImg,
+      maskCanvasRef.current,
+      manualRestoreCanvasRef.current,
+      manualEraseCanvasRef.current,
+      transform,
+      adjustments,
+      outputDims.width,
+      outputDims.height,
+      isComparingOriginal,
+      composedSubjectRef.current,
+      hasPixelFx && activeTab === 'single'
+    );
+
+    if (activeTab === 'sheet') {
+      renderPrintSheetCanvas(
+        sheetCanvasRef.current,
+        singleCanvasRef.current,
+        selectedPaper,
+        outputDims.widthMm,
+        outputDims.heightMm,
+        sheetSettings
+      );
     }
 
     setRenderVersion((v) => v + 1);
+
+    if (hasPixelFx && activeTab === 'single') {
+      settleTimerRef.current = window.setTimeout(() => {
+        if (!singleCanvasRef.current) return;
+        renderPassportCanvas(
+          singleCanvasRef.current,
+          sourceImg,
+          maskCanvasRef.current,
+          manualRestoreCanvasRef.current,
+          manualEraseCanvasRef.current,
+          transform,
+          adjustments,
+          outputDims.width,
+          outputDims.height,
+          isComparingOriginal,
+          composedSubjectRef.current,
+          false
+        );
+        setRenderVersion((v) => v + 1);
+      }, 65);
+    }
+
+    return () => {
+      if (settleTimerRef.current) {
+        window.clearTimeout(settleTimerRef.current);
+      }
+    };
   }, [
     sourceImg,
     transform,
@@ -464,6 +591,7 @@ export default function App() {
     isComparingOriginal,
     selectedPaper,
     sheetSettings,
+    activeTab,
   ]);
 
   const handleSelectPreset = (presetId: string) => {
@@ -548,7 +676,8 @@ export default function App() {
     ctx.lineTo(p1.x, p1.y);
     ctx.stroke();
 
-    if (singleCanvasRef.current && sheetCanvasRef.current) {
+    rebuildComposedSubject(sourceImg);
+    if (singleCanvasRef.current) {
       renderPassportCanvas(
         singleCanvasRef.current,
         sourceImg,
@@ -559,16 +688,20 @@ export default function App() {
         adjustments,
         outputDims.width,
         outputDims.height,
-        isComparingOriginal
+        isComparingOriginal,
+        composedSubjectRef.current,
+        true
       );
-      renderPrintSheetCanvas(
-        sheetCanvasRef.current,
-        singleCanvasRef.current,
-        selectedPaper,
-        outputDims.widthMm,
-        outputDims.heightMm,
-        sheetSettings
-      );
+      if (activeTab === 'sheet' && sheetCanvasRef.current) {
+        renderPrintSheetCanvas(
+          sheetCanvasRef.current,
+          singleCanvasRef.current,
+          selectedPaper,
+          outputDims.widthMm,
+          outputDims.heightMm,
+          sheetSettings
+        );
+      }
       setRenderVersion((v) => v + 1);
     }
   };
@@ -592,7 +725,8 @@ export default function App() {
         manualEraseCanvasRef.current.height
       );
     }
-    if (sourceImg && singleCanvasRef.current && sheetCanvasRef.current) {
+    if (sourceImg && singleCanvasRef.current) {
+      rebuildComposedSubject(sourceImg);
       renderPassportCanvas(
         singleCanvasRef.current,
         sourceImg,
@@ -603,16 +737,20 @@ export default function App() {
         adjustments,
         outputDims.width,
         outputDims.height,
-        isComparingOriginal
+        isComparingOriginal,
+        composedSubjectRef.current,
+        false
       );
-      renderPrintSheetCanvas(
-        sheetCanvasRef.current,
-        singleCanvasRef.current,
-        selectedPaper,
-        outputDims.widthMm,
-        outputDims.heightMm,
-        sheetSettings
-      );
+      if (activeTab === 'sheet' && sheetCanvasRef.current) {
+        renderPrintSheetCanvas(
+          sheetCanvasRef.current,
+          singleCanvasRef.current,
+          selectedPaper,
+          outputDims.widthMm,
+          outputDims.heightMm,
+          sheetSettings
+        );
+      }
       setRenderVersion((v) => v + 1);
     }
   };
@@ -632,6 +770,7 @@ export default function App() {
     if (!singleCanvasRef.current) return;
     setIsExporting(true);
     try {
+      flushFullQualitySingle();
       const ext = format === 'image/png' ? 'png' : 'jpg';
       const blob = await exportCanvasBlob(
         singleCanvasRef.current,
@@ -651,6 +790,7 @@ export default function App() {
     if (!sheetCanvasRef.current) return;
     setIsExporting(true);
     try {
+      flushFullQualitySheet();
       const blob = await exportCanvasBlob(sheetCanvasRef.current, 'image/jpeg', null);
       triggerDownloadBlob(
         blob,
@@ -665,6 +805,7 @@ export default function App() {
     if (!singleCanvasRef.current) return;
     setIsExporting(true);
     try {
+      flushFullQualitySingle();
       exportSinglePhotoPdf(
         singleCanvasRef.current,
         outputDims.widthMm,
@@ -680,6 +821,7 @@ export default function App() {
     if (!sheetCanvasRef.current) return;
     setIsExporting(true);
     try {
+      flushFullQualitySheet();
       exportPrintSheetPdf(
         sheetCanvasRef.current,
         selectedPaper,
@@ -707,29 +849,8 @@ export default function App() {
       maskDimsRef.current = { w: maskResult.width, h: maskResult.height };
       setCutoutEngine(maskResult.engine);
       ensureManualCanvases(maskResult.width, maskResult.height);
-
-      if (singleCanvasRef.current && sheetCanvasRef.current) {
-        renderPassportCanvas(
-          singleCanvasRef.current,
-          sourceImg,
-          maskCanvasRef.current,
-          manualRestoreCanvasRef.current,
-          manualEraseCanvasRef.current,
-          transform,
-          adjustments,
-          outputDims.width,
-          outputDims.height,
-          isComparingOriginal
-        );
-        renderPrintSheetCanvas(
-          sheetCanvasRef.current,
-          singleCanvasRef.current,
-          selectedPaper,
-          outputDims.widthMm,
-          outputDims.heightMm,
-          sheetSettings
-        );
-      }
+      rebuildComposedSubject(sourceImg);
+      flushFullQualitySheet();
       setRenderVersion((v) => v + 1);
     } finally {
       setIsProcessing(false);
@@ -818,7 +939,18 @@ export default function App() {
       <Header
         lang={lang}
         activeTool={activeTool}
-        onSelectTool={setActiveTool}
+        onSelectTool={(nextTool) => {
+          if (nextTool === 'cv' && sourceImg && singleCanvasRef.current) {
+            flushFullQualitySingle();
+            try {
+              const freshUrl = singleCanvasRef.current.toDataURL('image/jpeg', 0.92);
+              setPassportPhotoDataUrl(freshUrl);
+            } catch {
+              // ignore
+            }
+          }
+          setActiveTool(nextTool);
+        }}
         onPrimaryAction={() => {
           if (activeTool === 'passport') {
             pendingUploadModeRef.current = isReadyPhotoMode ? 'ready' : uploadMode;
@@ -917,11 +1049,18 @@ export default function App() {
                     onConvertReadyToAi={handleConvertReadyToAi}
                     onQuickDownloadJpg={() => handleDownloadSingle('image/jpeg')}
                     onUseInCv={() => {
-                      if (passportPhotoDataUrl) {
-                        setCvData((prev) => ({
-                          ...prev,
-                          photoDataUrl: passportPhotoDataUrl,
-                        }));
+                      if (sourceImg && singleCanvasRef.current) {
+                        flushFullQualitySingle();
+                        try {
+                          const freshUrl = singleCanvasRef.current.toDataURL('image/jpeg', 0.92);
+                          setPassportPhotoDataUrl(freshUrl);
+                          setCvData((prev) => ({
+                            ...prev,
+                            photoDataUrl: freshUrl,
+                          }));
+                        } catch {
+                          // ignore
+                        }
                       }
                       setActiveTool('cv');
                       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -974,7 +1113,10 @@ export default function App() {
                     onDownloadSinglePdf={handleDownloadSinglePdf}
                     onDownloadSheet={handleDownloadSheet}
                     onDownloadSheetPdf={handleDownloadSheetPdf}
-                    onPrintSheet={() => window.print()}
+                    onPrintSheet={() => {
+                      flushFullQualitySheet();
+                      window.print();
+                    }}
                     onRerunCutout={handleRerunCutout}
                     isProcessingCutout={isProcessing}
                     isExporting={isExporting}
@@ -991,40 +1133,48 @@ export default function App() {
           </>
         )}
 
-        {activeTool === 'cv' && (
-          <CvMaker
-            lang={lang}
-            onToggleLang={setLang}
-            passportPhotoDataUrl={passportPhotoDataUrl}
-            cvData={cvData}
-            onCvDataChange={setCvData}
-            registerDownloadPdf={(fn) => {
-              toolPdfActionRef.current = fn;
-            }}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="max-w-[1360px] mx-auto px-6 py-16 text-center text-sm text-slate-500">
+              {lang === 'bn' ? 'লোড হচ্ছে...' : 'Loading workspace...'}
+            </div>
+          }
+        >
+          {activeTool === 'cv' && (
+            <CvMaker
+              lang={lang}
+              onToggleLang={setLang}
+              passportPhotoDataUrl={passportPhotoDataUrl}
+              cvData={cvData}
+              onCvDataChange={setCvData}
+              registerDownloadPdf={(fn) => {
+                toolPdfActionRef.current = fn;
+              }}
+            />
+          )}
 
-        {activeTool === 'nid' && (
-          <NidPdfMaker
-            lang={lang}
-            onToggleLang={setLang}
-            registerDownloadPdf={(fn) => {
-              toolPdfActionRef.current = fn;
-            }}
-          />
-        )}
+          {activeTool === 'nid' && (
+            <NidPdfMaker
+              lang={lang}
+              onToggleLang={setLang}
+              registerDownloadPdf={(fn) => {
+                toolPdfActionRef.current = fn;
+              }}
+            />
+          )}
 
-        {activeTool === 'invoice' && (
-          <InvoiceMaker
-            lang={lang}
-            onToggleLang={setLang}
-            invoiceData={invoiceData}
-            onInvoiceDataChange={setInvoiceData}
-            registerDownloadPdf={(fn) => {
-              toolPdfActionRef.current = fn;
-            }}
-          />
-        )}
+          {activeTool === 'invoice' && (
+            <InvoiceMaker
+              lang={lang}
+              onToggleLang={setLang}
+              invoiceData={invoiceData}
+              onInvoiceDataChange={setInvoiceData}
+              registerDownloadPdf={(fn) => {
+                toolPdfActionRef.current = fn;
+              }}
+            />
+          )}
+        </Suspense>
 
         {isProcessing && (
           <div className="fixed bottom-6 right-6 z-40 w-72 bg-slate-900 text-white text-xs font-medium px-4 py-3 rounded-xl shadow-lg space-y-2">
