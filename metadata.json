@@ -1,0 +1,6 @@
+{
+  "name": "PassportStudio",
+  "description": "Automatic browser-based passport, visa, and ID photo maker with biometric face alignment, studio background replacement, and printable 4x6 and A4 sheet export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
